@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Cart = require('../models/cart.model');
 const Product = require('../models/product.model');
 const Coupon = require('../models/counpon.model');
@@ -9,8 +10,49 @@ const CART_TTL_MS = 5 * 60 * 1000; // 5 phút
 
 const totalSeats = (qty) => (qty.adult || 0) + (qty.child || 0) + (qty.baby || 0);
 
+/**
+ * Atomic: trừ seatsAvailable đúng 1 lần duy nhất, kể cả khi 1000 request đồng thời.
+ * MongoDB đảm bảo findOneAndUpdate là atomic — check $gte và $inc xảy ra trong cùng 1 operation,
+ * không có khe hở nào giữa "đọc" và "ghi" để request khác chen vào.
+ *
+ * Nếu update trả về null → không đủ chỗ (hoặc schedule không tồn tại / soldout).
+ */
+async function _atomicDecrementSeats(productId, departureScheduleId, seats) {
+    return Product.findOneAndUpdate(
+        {
+            _id: productId,
+            departureSchedules: {
+                $elemMatch: {
+                    _id: new mongoose.Types.ObjectId(String(departureScheduleId)),
+                    seatsAvailable: { $gte: seats },
+                    status: { $ne: 'soldout' },
+                },
+            },
+        },
+        {
+            $inc: { 'departureSchedules.$.seatsAvailable': -seats },
+        },
+        { new: true },
+    );
+}
+
+/**
+ * Sau khi trừ seats, kiểm tra nếu = 0 thì set status → soldout.
+ * Dùng updateOne riêng để tránh ghi đè document cũ.
+ */
+async function _syncSoldoutStatus(productId, departureScheduleId, updatedProduct) {
+    const updatedSchedule = updatedProduct.departureSchedules.id(departureScheduleId);
+    if (updatedSchedule && updatedSchedule.seatsAvailable === 0) {
+        await Product.updateOne(
+            { _id: productId, 'departureSchedules._id': departureScheduleId },
+            { $set: { 'departureSchedules.$.status': 'soldout' } },
+        );
+    }
+}
+
 class CartService {
     async createCart(userId, departureScheduleId, quantity, productId) {
+        // Đọc product để lấy thông tin giá & validation cơ bản
         const product = await Product.findById(productId);
         if (!product) throw new BadRequestError('Tour không tồn tại');
 
@@ -20,7 +62,27 @@ class CartService {
 
         const seatsRequested = totalSeats(quantity);
 
-        // Tìm giỏ hàng user
+        // ✅ FIX RACE CONDITION: Atomic check + decrement trong 1 operation
+        // Thay vì: đọc → kiểm tra → trừ → save (có thể bị oversell)
+        // Nay dùng: findOneAndUpdate với $elemMatch + $gte → atomic, không thể oversell
+        const updatedProduct = await _atomicDecrementSeats(productId, departureScheduleId, seatsRequested);
+
+        if (!updatedProduct) {
+            // Atomic update thất bại → lấy lại số chỗ thực tế để báo lỗi chính xác
+            const freshProduct = await Product.findById(productId);
+            const freshSchedule = freshProduct?.departureSchedules.id(departureScheduleId);
+            const remaining = freshSchedule?.seatsAvailable ?? 0;
+            throw new BadRequestError(
+                remaining > 0
+                    ? `Tour này chỉ còn ${remaining} chỗ trống, bạn đã yêu cầu ${seatsRequested} chỗ`
+                    : 'Đợt khởi hành này đã hết chỗ',
+            );
+        }
+
+        // Cập nhật status soldout nếu vừa hết chỗ
+        await _syncSoldoutStatus(productId, departureScheduleId, updatedProduct);
+
+        // --- Cập nhật giỏ hàng ---
         let cart = await Cart.findOne({ user: userId });
         if (!cart) {
             cart = new Cart({ user: userId, items: [], totalCartPrice: 0 });
@@ -33,12 +95,7 @@ class CartService {
         );
 
         if (existingItem) {
-            // Chỉ cần thêm delta slots mới
-            const deltaSeats = seatsRequested;
-            if (schedule.seatsAvailable < deltaSeats) {
-                throw new BadRequestError(`Tour này chỉ còn ${schedule.seatsAvailable} chỗ trống`);
-            }
-
+            // Item đã tồn tại → cộng thêm số lượng, reset TTL
             existingItem.quantity.adult += quantity.adult || 0;
             existingItem.quantity.child += quantity.child || 0;
             existingItem.quantity.baby += quantity.baby || 0;
@@ -46,15 +103,9 @@ class CartService {
                 (quantity.adult || 0) * existingItem.priceSnapshot.adult +
                 (quantity.child || 0) * existingItem.priceSnapshot.child +
                 (quantity.baby || 0) * existingItem.priceSnapshot.baby;
-            // Reset TTL khi khách tương tác lại
             existingItem.reservedAt = new Date();
-
-            schedule.seatsAvailable -= deltaSeats;
         } else {
-            if (schedule.seatsAvailable < seatsRequested) {
-                throw new BadRequestError(`Tour này chỉ còn ${schedule.seatsAvailable} chỗ trống`);
-            }
-
+            // Item mới → tạo cart item với price snapshot tại thời điểm đặt
             const flashSale = await FlashSale.findOne({ productId });
 
             const priceSnapshot = {
@@ -80,19 +131,10 @@ class CartService {
                 totalItemPrice,
                 reservedAt: new Date(),
             });
-
-            schedule.seatsAvailable -= seatsRequested;
-        }
-
-        // Cập nhật trạng thái nếu hết chỗ
-        if (schedule.seatsAvailable === 0) {
-            schedule.status = 'soldout';
         }
 
         cart.totalCartPrice = cart.items.reduce((sum, i) => sum + i.totalItemPrice, 0);
-
-        // Lưu song song cả cart lẫn product (seats đã bị trừ)
-        await Promise.all([cart.save(), product.save()]);
+        await cart.save();
         return cart;
     }
 
@@ -114,18 +156,34 @@ class CartService {
         const delta = newSeats - oldSeats;
 
         if (delta > 0) {
-            // Tăng số lượng → cần thêm slot
-            if (schedule.seatsAvailable < delta) {
+            // ✅ FIX: Tăng số lượng → atomic decrement thêm delta slots
+            const updatedProduct = await _atomicDecrementSeats(
+                item.product,
+                item.departureScheduleId,
+                delta,
+            );
+
+            if (!updatedProduct) {
+                const freshProduct = await Product.findById(item.product);
+                const freshSchedule = freshProduct?.departureSchedules.id(item.departureScheduleId);
+                const remaining = freshSchedule?.seatsAvailable ?? 0;
                 throw new BadRequestError(
-                    `Tour này chỉ còn ${schedule.seatsAvailable} chỗ trống, không thể tăng thêm ${delta} chỗ`,
+                    remaining > 0
+                        ? `Tour này chỉ còn ${remaining} chỗ trống, không thể tăng thêm ${delta} chỗ`
+                        : 'Đợt khởi hành này đã hết chỗ',
                 );
             }
-            schedule.seatsAvailable -= delta;
-            if (schedule.seatsAvailable === 0) schedule.status = 'soldout';
+
+            await _syncSoldoutStatus(item.product, item.departureScheduleId, updatedProduct);
         } else if (delta < 0) {
-            // Giảm số lượng → hoàn trả slot
-            schedule.seatsAvailable += Math.abs(delta);
-            if (schedule.status === 'soldout') schedule.status = 'available';
+            // Giảm số lượng → hoàn trả slot (không cần atomic check vì chỉ tăng)
+            await Product.updateOne(
+                { _id: item.product, 'departureSchedules._id': item.departureScheduleId },
+                {
+                    $inc: { 'departureSchedules.$.seatsAvailable': Math.abs(delta) },
+                    $set: { 'departureSchedules.$.status': 'available' },
+                },
+            );
         }
 
         item.quantity = quantity;
@@ -136,8 +194,7 @@ class CartService {
         item.reservedAt = new Date(); // Reset TTL
 
         cart.totalCartPrice = cart.items.reduce((sum, i) => sum + i.totalItemPrice, 0);
-
-        await Promise.all([cart.save(), product.save()]);
+        await cart.save();
         return cart;
     }
 
@@ -271,7 +328,7 @@ class CartService {
     }
 }
 
-// Helper nội bộ: hoàn trả seatsAvailable cho 1 cart item
+// Helper nội bộ: hoàn trả seatsAvailable cho 1 cart item (dùng $inc atomic)
 async function _releaseSeats(item) {
     const seatsToReturn = totalSeats(item.quantity);
     if (seatsToReturn === 0) return;

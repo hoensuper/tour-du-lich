@@ -373,10 +373,12 @@ class UserService {
             ]);
 
             const ordersByStatus = await Payment.aggregate([
+                { $match: Object.keys(dateFilter).length > 0 ? dateFilter : {} },
                 { $group: { _id: '$paymentStatus', count: { $sum: 1 } } },
             ]);
 
             const popularTours = await Payment.aggregate([
+                { $match: revenueMatch },
                 { $unwind: '$items' },
                 { $group: { _id: '$items.product', bookings: { $sum: 1 }, revenue: { $sum: '$items.totalItemPrice' } } },
                 { $lookup: { from: 'products', localField: '_id', foreignField: '_id', as: 'product' } },
@@ -386,11 +388,13 @@ class UserService {
             ]);
 
             const feedbackByRating = await Feedback.aggregate([
+                { $match: Object.keys(dateFilter).length > 0 ? dateFilter : {} },
                 { $group: { _id: '$rating', count: { $sum: 1 } } },
                 { $sort: { _id: -1 } },
             ]);
 
             const newUsersByMonth = await User.aggregate([
+                { $match: Object.keys(dateFilter).length > 0 ? dateFilter : {} },
                 { $group: { _id: { year: { $year: '$createdAt' }, month: { $month: '$createdAt' } }, count: { $sum: 1 } } },
                 { $sort: { '_id.year': 1, '_id.month': 1 } },
                 { $limit: 6 },

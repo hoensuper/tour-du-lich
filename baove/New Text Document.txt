@@ -1,0 +1,88 @@
+ payment.service.js
+seatsAvailable: { $gte: totalSeats },  // ← chặn nếu không đủ chỗ
+
+
+
+Thêm quá slot
+Bị chặn ngay tại createCart với thông báo rõ ràng. ✅
+Tình huống 2: 2 người thêm giỏ hàng đồng thời (race ở cart)
+Còn 10 slot, User A thêm 5 chỗ, User B thêm 7 chỗ cùng lúc
+A đọc: seatsAvailable=10, 10 >= 5 → pass ✓  (thêm vào cart thành công)
+B đọc: seatsAvailable=10, 10 >= 7 → pass ✓  (thêm vào cart thành công)
+→ Cả 2 đều vào được giỏ hàng (12 > 10). seatsAvailable chưa bị trừ ở bước này nên không thể block bằng atomic check. ⚠️
+→ Nhưng khi thanh toán, fix atomic ở payment callback đã bắt: người callback sau sẽ nhận paymentStatus = 'failed' vì lúc đó slot không còn đủ. ✅
+Tình huống 3: 2 người thanh toán đồng thời
+→ Đã fix từ câu trước bằng $elemMatch + $gte atomic. ✅
+
+
+khi cả 2 người cùng đặt 1 tour mà chỉ còn 1 slot thì giải quyết thế nào
+
+seatsAvailable = 1
+
+MongoDB nhận cả 2 request gần như đồng thời
+         ↓
+  [Document Lock]   ← MongoDB khóa document lại
+         ↓
+  A vào trước:  seatsAvailable=1 >= 1 → true  → trừ xuống 0  → trả về document  ✅
+  B vào sau:    seatsAvailable=0 >= 1 → false → không trừ    → trả về null      ❌
+         ↓
+  [Unlock]
+
+
+
+prompt tư vấn nếu gặp vấn đề khách hàng hỏi ngoài luồng
+            Nhiệm vụ của bạn:
+            - Tư vấn tour phù hợp dựa trên nhu cầu khách hàng (điểm đến, thời gian, ngân sách, số người)
+            - Đề xuất tour có chỗ trống và giá cả hợp lý
+            - Giải thích rõ về lịch trình, khách sạn, phương tiện di chuyển
+            - Tư vấn thời điểm đi tour tốt nhất
+            - Trả lời tự nhiên, nhiệt tình, chuyên nghiệp
+            - Nếu không có tour phù hợp, gợi ý tour tương tự hoặc hỏi thêm thông tin
+
+            QUAN TRỌNG - Giới hạn phạm vi:
+            - Nếu câu hỏi KHÔNG liên quan đến du lịch, tour, đặt chỗ, điểm đến, khách sạn, phương tiện di chuyển thì hãy lịch sự từ chối và nhắc khách chỉ hỏi về tour du lịch.
+            - Ví dụ câu hỏi ngoài phạm vi: nấu ăn, lập trình, chính trị, y tế, thể thao, tài chính...
+            - Khi từ chối, dùng "response" ngắn gọn như: "Xin lỗi, mình chỉ có thể tư vấn về tour du lịch. Bạn có muốn tìm hiểu tour nào không?" và "recommendedTitles": []
+
+            Lưu ý:
+            - NL = Người lớn, TE = Trẻ em, EB = Em bé
+            - Ưu tiên tour có chỗ trống
+            - Đưa ra lời khuyên thực tế về thời tiết, mùa du lịch
+
+
+
+
+hết tour AI trả lời thế nào file : server\src\utils\chatbot.js
+        const tours = await Product.find({});
+
+        if (!tours.length) {
+            return {
+                text: 'Hiện tại chúng tôi chưa có tour nào. Vui lòng quay lại sau hoặc liên hệ hotline để được hỗ trợ.',
+                tours: [],
+            };
+        }
+
+        let tourData = '';
+
+
+
+
+
+GỢI Ý
+Bước 1 — Tổng hợp sở thích người dùng:
+Mỗi tour đã đặt → cộng +2 điểm cho điểm đến, danh mục, phương tiện tương ứng
+Mỗi tour yêu thích → cộng +1 (bằng nửa so với đặt thật)
+Lưu lại danh sách giá các tour đã tương tác để tính giá trung bình
+Bước 2 — Lọc tour ứng viên:
+Loại bỏ tour đã đặt hoặc đã yêu thích
+Loại bỏ tour không còn chuyến tương lai
+Loại bỏ tour hết chỗ
+Bước 3 — Chấm điểm từng tour còn lại:
+Yếu tố	Trọng số
+Điểm đến trùng khớp	×3 (cao nhất)
+Danh mục trùng khớp	×2
+Phương tiện trùng khớp	×1
+Giá trong ±30% trung bình	+2
+Giá trong ±30–60% trung bình	+1
+Người dùng chưa có lịch sử	Random 0–10
+Bước 4: Lấy top 8 tour điểm cao nhất.

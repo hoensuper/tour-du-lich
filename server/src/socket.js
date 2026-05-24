@@ -59,8 +59,14 @@ async function initSocket(server) {
 
             socket.on('disconnect', async () => {
                 if (socket.userId) {
-                    connectedUsers.delete(socket.userId);
-                    await modelUser.findByIdAndUpdate(socket.userId, { isOnline: false });
+                    // Chỉ xóa khỏi map nếu socket này vẫn là socket hiện tại của user.
+                    // Tránh bug React StrictMode: effect chạy 2 lần → socket1 disconnect
+                    // SAU KHI socket2 đã ghi đè vào map → socket1 xóa nhầm socket2,
+                    // khiến user biến mất khỏi connectedUsers dù vẫn đang online.
+                    if (connectedUsers.get(socket.userId) === socket.id) {
+                        connectedUsers.delete(socket.userId);
+                        await modelUser.findByIdAndUpdate(socket.userId, { isOnline: false });
+                    }
                 }
                 console.log('User disconnected:', socket.id);
             });
